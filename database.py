@@ -1,32 +1,27 @@
-# database.py
-# برای مدیریت دیتابیس
 import sqlite3
-import sys
-# چک می کند اگر کتابخانه در مسیر نسبی نبود آن را اضافه کند
-custom_path = r"C:\Users\Parsa\AppData\Local\Programs\Python\Python313\Lib\site-packages"
-if custom_path not in sys.path:
-    sys.path.append(custom_path)
-
-# حالا می توانید بسته را import کنید
-try:
-    import bcrypt
-    print(f"Package bcrypt imported successfully!")
-except ImportError:
-    print(f"Could not import bcrypt. Please check the path and package name.")
-
-# برای الگوریتم هوش مصنوعی
+import logging
 from difflib import get_close_matches
 
-# کلاس ساخت دیتابیس و جداول
+try:
+    import bcrypt
+except ImportError:
+    bcrypt = None
+    logging.error("کتابخانه bcrypt نصب نیست. برای استفاده از سیستم ثبت‌نام، آن را نصب کنید.")
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
 class DatabaseManager:
+    """مدیریت پایگاه داده چت‌بات"""
+
     def __init__(self, db_name='qa_database.db'):
         self.conn = sqlite3.connect(db_name)
         self.cursor = self.conn.cursor()
         self._create_tables()
         self._insert_initial_data()
-    
+        self._build_qa_cache()
+
     def _create_tables(self):
-        """ایجاد جداول دیتابیس"""
+        """ایجاد جداول پایگاه داده در صورت عدم وجود"""
         tables = [
             '''CREATE TABLE IF NOT EXISTS users (
                 username TEXT PRIMARY KEY,
@@ -49,13 +44,16 @@ class DatabaseManager:
                 main_word TEXT
             )'''
         ]
-        
         for table in tables:
             self.cursor.execute(table)
         self.conn.commit()
-    
+
     def _insert_initial_data(self):
-        """درج داده‌های اولیه"""
+        """درج داده‌های پیش‌فرض (در صورت خالی بودن جداول)"""
+        self.cursor.execute("SELECT COUNT(*) FROM qa")
+        if self.cursor.fetchone()[0] > 0:
+            return
+
         initial_qa = [
             ("سلام", "سلام! خوش آمدی 😊"),
             ("حالت چطوره", "من خوبم، ممنون 🌸"),
@@ -1388,7 +1386,7 @@ class DatabaseManager:
     ("اهمیت 'برق پایدار' (Grid Stability) چیست؟", "اطمینان از تأمین مداوم و بدون وقفه برق با کیفیت مناسب (ولتاژ و فرکانس ثابت) برای مصرف‌کنندگان."),
     ("نقش 'تکنولوژی‌های ذخیره‌سازی انرژی' (Energy Storage Technologies) در گذار به انرژی پاک چیست؟", "این تکنولوژی‌ها برای جبران نوسانات منابع تجدیدپذیر (مانند خورشید و باد) و اطمینان از پایداری شبکه ضروری هستند."),
         ]
-        
+
         synonyms = [
             ("سلامتی", "سلام"),
             ("حال", "حالت چطوره"),
@@ -1396,28 +1394,37 @@ class DatabaseManager:
             ("نامت", "نام تو چیست"),
             ("علم تجربی", "علوم تجربی چیست"),
         ]
-        
+
         for q, a in initial_qa:
             self.cursor.execute(
                 "INSERT OR IGNORE INTO qa (question, answer) VALUES (?, ?)",
                 (q, a)
             )
-        
+
         for word, main in synonyms:
             self.cursor.execute(
                 "INSERT OR IGNORE INTO synonyms VALUES (?, ?)",
                 (word, main)
             )
-        
+
         self.conn.commit()
-    
+
+    def _build_qa_cache(self):
+        """ساخت کش داخلی از تمام پرسش‌ها برای جستجوی سریع"""
+        self.cursor.execute("SELECT question, answer FROM qa")
+        self._qa_cache = {row[0]: row[1] for row in self.cursor.fetchall()}
+
+    # -----------------------------------------------------------------
+    # مدیریت کاربران
+    # -----------------------------------------------------------------
     def register_user(self, username, password):
-        """ثبت نام کاربر جدید"""
+        """ثبت‌نام کاربر جدید با هش کردن رمز عبور"""
+        if bcrypt is None:
+            return False, "کتابخانه bcrypt نصب نیست. امکان ثبت‌نام وجود ندارد."
         if len(password) < 8:
             return False, "رمز عبور باید حداقل ۸ کاراکتر باشد"
-        
+
         password_hash = bcrypt.hashpw(password.encode(), bcrypt.gensalt())
-        
         try:
             self.cursor.execute(
                 "INSERT INTO users VALUES (?, ?)",
@@ -1427,108 +1434,143 @@ class DatabaseManager:
             return True, "ثبت نام موفق"
         except sqlite3.IntegrityError:
             return False, "نام کاربری قبلاً ثبت شده است"
-    
+        except Exception as e:
+            logging.error(f"خطا در ثبت‌نام: {e}")
+            return False, "خطای پایگاه داده"
+
     def authenticate_user(self, username, password):
-        """احراز هویت کاربر"""
-        self.cursor.execute(
-            "SELECT password_hash FROM users WHERE username=?",
-            (username,)
-        )
-        result = self.cursor.fetchone()
-        
-        if result and bcrypt.checkpw(password.encode(), result[0]):
-            return True
-        return False
-    
+        """بررسی اعتبار کاربر با هش ذخیره‌شده"""
+        if bcrypt is None:
+            return False
+        try:
+            self.cursor.execute(
+                "SELECT password_hash FROM users WHERE username=?",
+                (username,)
+            )
+            result = self.cursor.fetchone()
+            if result and bcrypt.checkpw(password.encode(), result[0]):
+                return True
+            return False
+        except Exception as e:
+            logging.error(f"خطا در احراز هویت: {e}")
+            return False
+
+    # -----------------------------------------------------------------
+    # جستجوی هوشمند پاسخ
+    # -----------------------------------------------------------------
     def smart_search(self, user_question):
-        """جستجوی هوشمند با تطبیق پیشرفته"""
-        # جستجوی مستقیم
-        self.cursor.execute(
-            "SELECT answer FROM qa WHERE LOWER(question)=LOWER(?)",
-            (user_question,)
-        )
-        result = self.cursor.fetchone()
-        if result:
-            self._increment_usage(user_question)
-            return result[0]
-        
-        # جستجوی مترادف‌ها
-        self.cursor.execute(
-            "SELECT main_word FROM synonyms WHERE LOWER(word)=LOWER(?)",
-            (user_question,)
-        )
-        synonym = self.cursor.fetchone()
-        if synonym:
-            return self.smart_search(synonym[0])
-        
-        # جستجوی مشابه
-        self.cursor.execute("SELECT question, answer FROM qa")
-        all_qa = self.cursor.fetchall()
-        
-        if not all_qa:
-            return None
-        
-        questions = [q[0].lower() for q in all_qa]
-        matches = get_close_matches(
-            user_question.lower(),
-            questions,
-            n=3,
-            cutoff=0.5
-        )
-        
+        """
+        جستجوی پاسخ با اولویت:
+        1. تطابق دقیق
+        2. مترادف‌ها
+        3. تطابق تقریبی با difflib
+        """
+        # ۱. جستجوی مستقیم
+        question_lower = user_question.lower()
+        for q, a in self._qa_cache.items():
+            if q.lower() == question_lower:
+                self._increment_usage(q)
+                return a
+
+        # ۲. جستجوی مترادف‌ها
+        try:
+            self.cursor.execute(
+                "SELECT main_word FROM synonyms WHERE LOWER(word)=LOWER(?)",
+                (user_question,)
+            )
+            synonym = self.cursor.fetchone()
+            if synonym:
+                return self.smart_search(synonym[0])
+        except Exception as e:
+            logging.error(f"خطا در جستجوی مترادف: {e}")
+
+        # ۳. جستجوی مشابه با difflib
+        questions = [q.lower() for q in self._qa_cache.keys()]
+        matches = get_close_matches(question_lower, questions, n=3, cutoff=0.5)
+
         for match in matches:
-            for q, a in all_qa:
+            for q, a in self._qa_cache.items():
                 if q.lower() == match:
                     self._increment_usage(q)
                     return a
-        
+
         return None
-    
+
     def _increment_usage(self, question):
-        """افزایش شماره استفاده از سوال"""
-        self.cursor.execute(
-            "UPDATE qa SET usage_count = usage_count + 1 WHERE question=?",
-            (question,)
-        )
-        self.conn.commit()
-    
+        """افزایش شمارنده استفاده از یک پرسش"""
+        try:
+            self.cursor.execute(
+                "UPDATE qa SET usage_count = usage_count + 1 WHERE question=?",
+                (question,)
+            )
+            self.conn.commit()
+        except Exception as e:
+            logging.error(f"خطا در افزایش شمارنده: {e}")
+
+    # -----------------------------------------------------------------
+    # مدیریت پرسش و پاسخ
+    # -----------------------------------------------------------------
     def add_qa(self, question, answer):
-        """افزودن سوال و جواب جدید"""
-        self.cursor.execute(
-            "INSERT OR REPLACE INTO qa (question, answer) VALUES (?, ?)",
-            (question, answer)
-        )
-        self.conn.commit()
-    
+        """افزودن پرسش و پاسخ جدید (و به‌روزرسانی کش)"""
+        try:
+            self.cursor.execute(
+                "INSERT OR REPLACE INTO qa (question, answer) VALUES (?, ?)",
+                (question, answer)
+            )
+            self.conn.commit()
+            self._qa_cache[question] = answer   # به‌روزرسانی کش
+        except Exception as e:
+            logging.error(f"خطا در افزودن QA: {e}")
+
+    # -----------------------------------------------------------------
+    # تاریخچه چت
+    # -----------------------------------------------------------------
     def add_chat_history(self, username, question, answer):
-        """ذخیره تاریخچه گفتگو"""
-        self.cursor.execute(
-            """INSERT INTO chat_history (username, question, answer) 
-               VALUES (?, ?, ?)""",
-            (username, question, answer)
-        )
-        self.conn.commit()
-    
+        """ثبت یک گفتگو در تاریخچه"""
+        try:
+            self.cursor.execute(
+                """INSERT INTO chat_history (username, question, answer) 
+                   VALUES (?, ?, ?)""",
+                (username, question, answer)
+            )
+            self.conn.commit()
+        except Exception as e:
+            logging.error(f"خطا در ثبت تاریخچه: {e}")
+
     def get_user_history(self, username):
-        """دریافت تاریخچه کاربر"""
-        self.cursor.execute(
-            """SELECT question, answer, timestamp 
-               FROM chat_history 
-               WHERE username=? 
-               ORDER BY timestamp DESC 
-               LIMIT 50""",
-            (username,)
-        )
-        return self.cursor.fetchall()
-    
+        """دریافت تاریخچه چت کاربر (حداکثر ۵۰ مورد)"""
+        try:
+            self.cursor.execute(
+                """SELECT question, answer, timestamp 
+                   FROM chat_history 
+                   WHERE username=? 
+                   ORDER BY timestamp DESC 
+                   LIMIT 50""",
+                (username,)
+            )
+            return self.cursor.fetchall()
+        except Exception as e:
+            logging.error(f"خطا در دریافت تاریخچه: {e}")
+            return []
+
     def get_popular_questions(self, limit=5):
-        """دریافت پرتکرارترین سوالات"""
-        self.cursor.execute(
-            "SELECT question FROM qa ORDER BY usage_count DESC LIMIT ?",
-            (limit,)
-        )
-        return [q[0] for q in self.cursor.fetchall()]
-    
+        """دریافت پرتکرارترین پرسش‌ها"""
+        try:
+            self.cursor.execute(
+                "SELECT question FROM qa ORDER BY usage_count DESC LIMIT ?",
+                (limit,)
+            )
+            return [row[0] for row in self.cursor.fetchall()]
+        except Exception as e:
+            logging.error(f"خطا در دریافت پرسش‌های پرتکرار: {e}")
+            return []
+
+    # -----------------------------------------------------------------
+    # مدیریت اتصال
+    # -----------------------------------------------------------------
     def close(self):
-        """بستن اتصال دیتابیس"""
-        self.conn.close()
+        """بستن اتصال پایگاه داده"""
+        try:
+            self.conn.close()
+        except Exception as e:
+            logging.error(f"خطا در بستن دیتابیس: {e}")
